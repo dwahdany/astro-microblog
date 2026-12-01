@@ -7,7 +7,7 @@ is_draft: true
 move: add
 legs:
   - ticker: ANT
-    weight: 0.135   # was 7.0%
+    weight: 0.145   # was 7.5%
 ---
 
 Still underpriced.

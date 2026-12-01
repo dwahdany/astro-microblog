@@ -40,6 +40,9 @@
  *   node scripts/import-ib.mjs private/* --map-suggest       # print a symbol map
  *
  *   --write         Write draft entries to src/content/portfolio/.
+ *   --reweigh       Update the weights of entries already on disk, in place
+ *                   (weight lines only; text and every other field untouched,
+ *                   and nothing else is written — not even the price cache).
  *   --map-suggest   Print a scripts/ib-symbol-map.json skeleton and exit.
  *   --map <json>    Symbol map (default scripts/ib-symbol-map.json).
  *   --prices <json> Price cache (default src/data/prices.json).
@@ -48,7 +51,7 @@
  *                   this output is not only read by you).
  */
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isUsTradingDay } from './us-market-calendar.mjs';
@@ -516,17 +519,28 @@ snapshots.sort((a, b) => (a.date < b.date ? -1 : 1));
 /**
  * A year-to-date statement covers the same ground as the one before it, so
  * chaining both would compound the same months twice — 2026 counted once at
- * 20.8% and again at 19.6% turned a 52% record into 82%. Keep one period per
- * start date: the one that runs furthest.
+ * 20.8% and again at 19.6% turned a 52% record into 82%. The same goes for a
+ * one-day report fetched to value the book on a decision date: its day is
+ * already inside a longer statement. So a period that lies wholly inside
+ * another is dropped from the return chain (its positions and trades still
+ * count; only its return figure is ignored).
  */
 {
-  const byStart = new Map();
-  for (const p of periods) {
-    const held = byStart.get(p.start);
-    if (!held || p.end > held.end) byStart.set(p.start, p);
+  const byStart = [...periods].sort((a, b) =>
+    (a.start ?? '') < (b.start ?? '') ? -1 : (a.start ?? '') > (b.start ?? '') ? 1 : a.end > b.end ? -1 : 1);
+  const kept = [];
+  for (const p of byStart) {
+    // Only a period that HAS a return figure may stand in for another: a long
+    // statement without one must not swallow a shorter one that has it.
+    if (p.start && kept.some((q) => q.twr != null && q.start && q.start <= p.start && p.end <= q.end)) continue;
+    kept.push(p);
   }
-  const superseded = periods.length - byStart.size;
-  periods = [...byStart.values()];
+  for (const [i, p] of kept.entries()) {
+    const q = kept.slice(0, i).find((k) => k.twr != null && p.twr != null && k.start && p.start && k.start <= p.end && p.start <= k.end);
+    if (q) console.log(`! Statement periods overlap without one containing the other (${q.start}..${q.end} and ${p.start}..${p.end}): the stretch they share is counted twice in the return chain below.`);
+  }
+  const superseded = periods.length - kept.length;
+  periods = kept;
   if (superseded > 0) {
     console.log(`Superseded statement period(s) ignored for the return chain: ${superseded}`);
   }
@@ -682,7 +696,7 @@ if (excluded.size) console.log(`\nExcluded by the map (weights are taken over th
 const prices = loadPrices(opt('prices'));
 if (!prices) {
   console.log('\n! No price cache at src/data/prices.json — run `npm run prices` first.');
-  console.log('  Weights are computed from the price cache, so nothing can be emitted yet.');
+  console.log('  Weights need it (for FX, and wherever the broker did not value the day), so nothing can be emitted yet.');
   process.exit(verified ? 0 : 1);
 }
 
@@ -814,16 +828,111 @@ if (brokerTickers.size) {
   }
 }
 
+// ---- broker valuations ----------------------------------------------------
+/**
+ * WHERE A WEIGHT COMES FROM
+ *
+ * A weight is value / total value, and the honest value of a holding is what
+ * the broker says it is worth. Quantity x a public price is only a stand-in —
+ * and a bad one when the cached series is a PROXY: the UCITS cybersecurity ETF
+ * held in London is cached as its US sibling, a different fund at a price
+ * about 1.6x higher, which overstated that holding by the same factor in
+ * every weight this script produced, and understated everything else.
+ *
+ * So, in order of preference:
+ *   1. The broker valued the book that very day (a statement's positions are
+ *      dated the decision day — fetch a one-day report for it): use its value
+ *      per share. These are the "IBKR-valued" decisions.
+ *   2. Otherwise the cached price, scaled by how far the broker's value per
+ *      share stood from that cached price on the nearest days it did value
+ *      the holding (interpolated between the two around the date). For a
+ *      series that is the real instrument the scale is 1 and nothing changes;
+ *      for a proxy it removes the difference in price level.
+ *
+ * Value per share is a market price. It is used here and goes nowhere: what
+ * is written is still only the weight.
+ */
+function fxToBase(ccy, date) {
+  if (!ccy) return null;
+  if (ccy === baseCurrency) return 1;
+  const direct = prices.series?.[`${ccy}${baseCurrency}=X`];
+  if (direct) {
+    const j = asOfIndex(direct, date);
+    if (j >= 0 && direct.adjClose[j] != null) return direct.adjClose[j];
+  }
+  const inverse = prices.series?.[`${baseCurrency}${ccy}=X`];
+  if (inverse) {
+    const j = asOfIndex(inverse, date);
+    if (j >= 0 && inverse.adjClose[j]) return 1 / inverse.adjClose[j];
+  }
+  return null;
+}
+
+const brokerUnits = new Map(); // ledger key -> Map<date, value per share in base currency>
+let snapshotDisagreement = 0;  // largest relative gap between two statements valuing the same holding on the same day
+for (const snap of snapshots) {
+  for (const [key, pos] of snap.positions) {
+    const date = pos.reportDate ?? snap.date;
+    const shares = pos.qty * multiplierOf(key);
+    const fx = date ? fxToBase(pos.currency, date) : null;
+    if (!date || !Number.isFinite(pos.value) || !shares || fx == null) continue;
+    const unit = (pos.value / shares) * fx;
+    if (!(unit > 0)) continue;
+    if (!brokerUnits.has(key)) brokerUnits.set(key, new Map());
+    const seen = brokerUnits.get(key).get(date);
+    if (seen) snapshotDisagreement = Math.max(snapshotDisagreement, Math.abs(unit / seen - 1));
+    brokerUnits.get(key).set(date, unit);
+  }
+}
+
+/** [{date, ratio}] — broker value per share over the cached level, on days the cache has a bar. */
+const anchorCache = new Map();
+function anchorsOf(key, y) {
+  if (anchorCache.has(key)) return anchorCache.get(key);
+  const out = [];
+  const series = prices.series?.[y];
+  for (const [date, unit] of [...(brokerUnits.get(key) ?? [])].sort()) {
+    if (!series?.dates?.includes(date)) continue; // a stale cached price would poison the ratio
+    const cached = levelInBase(prices, y, date, baseCurrency);
+    if (cached > 0) out.push({ date, ratio: unit / cached });
+  }
+  anchorCache.set(key, out);
+  return out;
+}
+
+const dayNumber = (isoDay) => Date.parse(`${isoDay}T00:00:00Z`) / 86_400_000;
+function scaleAt(key, y, date) {
+  const anchors = anchorsOf(key, y);
+  if (!anchors.length) return 1;
+  if (date <= anchors[0].date) return anchors[0].ratio;
+  if (date >= anchors.at(-1).date) return anchors.at(-1).ratio;
+  const hi = anchors.findIndex((a) => a.date >= date);
+  const a = anchors[hi - 1], b = anchors[hi];
+  const t = (dayNumber(date) - dayNumber(a.date)) / (dayNumber(b.date) - dayNumber(a.date));
+  return a.ratio + (b.ratio - a.ratio) * t;
+}
+
+/** Value per share in base currency on `date`, and whether the broker itself supplied it. */
+function levelFor(key, y, date) {
+  const unit = brokerUnits.get(key)?.get(date);
+  if (unit) return { level: unit, valued: true };
+  const cached = levelInBase(prices, y, date, baseCurrency);
+  if (cached == null) return null;
+  return { level: cached * scaleAt(key, y, date), valued: false };
+}
+
 const missing = new Set();
-function weightsAt(qtyMap, date) {
+/** Weights of a book on a date. `estimated`, when given, collects the tickers the broker did not value that day. */
+function weightsAt(qtyMap, date, estimated = null) {
   const vals = new Map();
   let total = 0;
   for (const [key, q] of qtyMap) {
     const y = yahooOf(key);
     if (!y) continue;
-    const lvl = levelInBase(prices, y, date, baseCurrency);
-    if (lvl == null) { missing.add(`${labelOfKey(key)} -> ${y}`); continue; }
-    const v = q * multiplierOf(key) * lvl;
+    const got = levelFor(key, y, date);
+    if (!got) { missing.add(`${labelOfKey(key)} -> ${y}`); continue; }
+    if (!got.valued) estimated?.push(y);
+    const v = q * multiplierOf(key) * got.level;
     vals.set(y, v);
     total += v;
   }
@@ -895,12 +1004,26 @@ for (const step of timeline) {
     );
   }
   const before = weightsAt(step.before, at);
-  const after = weightsAt(step.after, at);
-  const legs = [...step.touched]
-    .map((key) => yahooOf(key))
-    .filter(Boolean)
-    .map((y) => ({ ticker: y, before: roundW(before.get(y) ?? 0), after: roundW(after.get(y) ?? 0) }))
-    .filter((l) => Math.abs(l.after - l.before) > 1e-9 || l.after > 0);
+  const estimated = [];
+  const after = weightsAt(step.after, at, estimated);
+  const touchedLegs = [...new Set([...step.touched].map((key) => yahooOf(key)).filter(Boolean))]
+    .map((y) => ({ ticker: y, before: roundW(before.get(y) ?? 0), after: roundW(after.get(y) ?? 0), exact: after.get(y) ?? 0 }));
+  // When this decision touched EVERY holding left in the book (the opening
+  // entry, typically), its weights are the whole book and must add up to 1:
+  // six weights each rounded to the half percent can land on 99.5% or 100.5%,
+  // and the engine would park the difference in cash or scale everything
+  // down. Hand the spare half points to the holdings that lost most in
+  // rounding. A leg sold to zero is not a holding and stays at exactly 0.
+  const held = touchedLegs.filter((l) => after.has(l.ticker));
+  if (after.size && held.length === after.size) {
+    const STEP = 0.005;
+    const floors = held.map((l) => Math.floor(l.exact / STEP + 1e-9));
+    let spare = Math.round(1 / STEP) - floors.reduce((a, b) => a + b, 0);
+    const byLoss = held.map((l, i) => i).sort((i, j) => (held[j].exact / STEP - floors[j]) - (held[i].exact / STEP - floors[i]));
+    for (const i of byLoss) { if (spare <= 0) break; floors[i]++; spare--; }
+    held.forEach((l, i) => { l.after = floors[i] * STEP; });
+  }
+  const legs = touchedLegs.filter((l) => Math.abs(l.after - l.before) > 1e-9 || l.after > 0);
   if (!legs.length) continue;
   const up = legs.some((l) => l.after > l.before + 1e-9);
   const down = legs.some((l) => l.after < l.before - 1e-9);
@@ -908,7 +1031,7 @@ for (const step of timeline) {
     : legs.every((l) => l.after < 1e-9) ? 'exit'
     : legs.every((l) => l.before < 1e-9) ? 'open'
     : up ? 'add' : 'trim';
-  planned.push({ date: step.date, kind, legs });
+  planned.push({ date: step.date, kind, legs, estimated: [...new Set(estimated)] });
 }
 
 if (missing.size) {
@@ -936,13 +1059,26 @@ for (const p of planned) {
   const legs = p.legs.map((l) => `${l.ticker} ${(l.before * 100).toFixed(1)}%→${(l.after * 100).toFixed(1)}%`).join(', ');
   console.log(`  ${p.date}  ${p.kind.padEnd(9)} ${legs}`);
 }
+{
+  const est = planned.filter((p) => p.estimated.length);
+  console.log(`\nPost-trade weights valued by IBKR on the day: ${planned.length - est.length} of ${planned.length} decisions.`);
+  if (est.length) {
+    console.log('Estimated from cached prices (no statement is dated that day — fetch a one-day report for an exact figure):');
+    for (const p of est) console.log(`    ${p.date}   ${p.estimated.join(', ')}`);
+  }
+  if (snapshotDisagreement > 0.002) {
+    console.log(`! Two statements value the same holding on the same day ${(snapshotDisagreement * 100).toFixed(2)}% apart — check their currencies.`);
+  }
+}
 
 // ---- emit ----------------------------------------------------------------
 const VERBS = { open: 'Opening', add: 'Adding to', trim: 'Trimming', exit: 'Exiting', rebalance: 'Rebalancing' };
 const slugify = (s) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60);
 
-if (!flags.has('--write')) {
-  console.log('\nDry run — nothing written. Re-run with --write to create draft entries.');
+const WRITE = flags.has('--write');
+const REWEIGH = flags.has('--reweigh');
+if (!WRITE && !REWEIGH) {
+  console.log('\nDry run — nothing written. Re-run with --write to create draft entries, or --reweigh to update existing ones.');
   process.exit(verified ? 0 : 1);
 }
 if (!verified && !flags.has('--force')) {
@@ -951,7 +1087,7 @@ if (!verified && !flags.has('--force')) {
   process.exit(1);
 }
 
-if (marksChanged) {
+if (marksChanged && WRITE) {
   // Same shape and key order fetch-prices.mjs writes, so the diff stays small.
   const sorted = {};
   for (const k of Object.keys(prices.series).sort()) sorted[k] = prices.series[k];
@@ -959,6 +1095,87 @@ if (marksChanged) {
   writeFileSync(pricesPath, JSON.stringify({ ...prices, series: sorted }, null, 0) + '\n');
   console.log(`  broker marks written to ${pricesPath}`);
 }
+
+// ---- reweigh existing entries ----------------------------------------------
+/**
+ * `--reweigh` brings the entries already on disk in line with the weights
+ * computed above, for when the way a weight is computed has improved. Only the
+ * `weight:` line of each leg (and its "# was" comment) is touched: titles,
+ * text, draft flags and every other field stay exactly as their author left
+ * them. An entry is matched by its date and its set of tickers, not by a
+ * recomputed file name, so a renamed entry is still found.
+ */
+function walkEntries(dir) {
+  const out = [];
+  if (!existsSync(dir)) return out;
+  for (const name of readdirSync(dir)) {
+    const full = join(dir, name);
+    if (statSync(full).isDirectory()) out.push(...walkEntries(full));
+    else if (name.endsWith('.md') && !name.startsWith('_')) out.push(full);
+  }
+  return out;
+}
+
+const tickerSetKey = (tickers) => [...new Set(tickers)].sort().join(' ');
+const diskEntries = walkEntries(join(REPO, 'src/content/portfolio')).map((file) => {
+  const text = readFileSync(file, 'utf8');
+  const fm = text.match(/^\uFEFF?---\r?\n([\s\S]*?)\r?\n---/)?.[1] ?? '';
+  return {
+    file,
+    text,
+    created: fm.match(/^created:\s*["']?(\d{4}-\d{2}-\d{2})/m)?.[1] ?? null,
+    move: fm.match(/^move:\s*(\w+)/m)?.[1] ?? null,
+    tickers: [...fm.matchAll(/^\s*-\s*ticker:\s*["']?([^\s"']+)["']?\s*$/gm)].map((m) => m[1]),
+  };
+});
+/** Every entry on disk for this decision: same date, same set of tickers — whatever the file is called. */
+const entriesFor = (p) => diskEntries.filter((e) => e.created === p.date && tickerSetKey(e.tickers) === tickerSetKey(p.legs.map((l) => l.ticker)));
+
+if (REWEIGH) {
+  let changedFiles = 0;
+  console.log('\nReweighing existing entries:');
+  for (const p of planned) {
+    const matches = entriesFor(p);
+    if (!matches.length) { console.log(`  ${p.date}  no entry on disk with legs ${tickerSetKey(p.legs.map((l) => l.ticker))} — left alone`); continue; }
+    for (const entry of matches) {
+      if (entry.move && entry.move !== p.kind) console.log(`  ${p.date}  ! entry says "${entry.move}", the weights now say "${p.kind}" — move left as written`);
+      const lines = entry.text.split('\n');
+      const notes = [];
+      for (const leg of p.legs) {
+        const escaped = leg.ticker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const at = lines.findIndex((l) => new RegExp(`^\\s*-\\s*ticker:\\s*["']?${escaped}["']?\\s*$`).test(l));
+        if (at < 0) continue;
+        let w = -1;
+        for (let i = at + 1; i < lines.length && !/^\s*-\s|^\S/.test(lines[i]); i++) {
+          if (/^\s*weight:/.test(lines[i])) { w = i; break; }
+        }
+        // weight: <number>, optionally quoted, optionally followed by a comment
+        const m = w < 0 ? null : lines[w].match(/^(\s*)weight:\s*["']?(\d*\.?\d+)["']?\s*(#.*?)?(\r?)$/);
+        if (!m) { notes.push(`${leg.ticker}: not sized by a plain weight — left alone`); continue; }
+        const [, indent, oldText, comment, eol] = m;
+        const old = Number(oldText);
+        const sameNumber = Math.abs(old - leg.after) < 1e-9;
+        // A comment that is not ours ("# sized to half the cash") is the
+        // author's. Keep it when the number stands; a new number replaces it.
+        if (sameNumber && comment && !/^#\s*was\b/.test(comment)) continue;
+        const next = `${indent}weight: ${leg.after.toFixed(3)}   # was ${(leg.before * 100).toFixed(1)}%${eol}`;
+        if (lines[w] === next) continue;
+        notes.push(sameNumber ? `${leg.ticker} comment only` : `${leg.ticker} ${(old * 100).toFixed(1)}%→${(leg.after * 100).toFixed(1)}%`);
+        lines[w] = next;
+      }
+      const updated = lines.join('\n');
+      if (updated !== entry.text) {
+        writeFileSync(entry.file, updated);
+        entry.text = updated;
+        changedFiles++;
+      }
+      console.log(`  ${p.date}  ${notes.length ? notes.join(', ') : 'unchanged'}${matches.length > 1 ? `   (${entry.file.split('/').pop()})` : ''}`);
+    }
+  }
+  console.log(`${changedFiles} entr${changedFiles === 1 ? 'y' : 'ies'} updated in place.`);
+}
+
+if (!WRITE) process.exit(0);
 
 let written = 0;
 for (const p of planned) {
@@ -969,6 +1186,10 @@ for (const p of planned) {
   mkdirSync(dir, { recursive: true });
   const file = join(dir, `${slug}.md`);
   if (existsSync(file)) { console.log(`  skip (exists) ${file}`); continue; }
+  // The same decision under another file name (renamed by hand, or named
+  // after a move type the weights no longer produce) is still the same entry.
+  const already = entriesFor(p)[0];
+  if (already) { console.log(`  skip (same decision in ${already.file})`); continue; }
   const legYaml = p.legs
     .map((l) => `  - ticker: ${l.ticker}\n    weight: ${l.after.toFixed(3)}   # was ${(l.before * 100).toFixed(1)}%`)
     .join('\n');

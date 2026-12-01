@@ -7,13 +7,13 @@ is_draft: false
 move: rebalance
 legs:
   - ticker: KO
-    weight: 0.000   # was 6.0%
+    weight: 0.000   # was 7.0%
   - ticker: NET
-    weight: 0.230   # was 15.0%
+    weight: 0.245   # was 16.5%
   - ticker: SPGI
-    weight: 0.000   # was 8.0%
+    weight: 0.000   # was 8.5%
   - ticker: UBER
-    weight: 0.120   # was 0.0%
+    weight: 0.130   # was 0.0%
 ---
 
 UBER has massive distribution and the market seems to discount them due to robotaxis, which I think are actually a bull-case for Uber. They can get all the advantages without the massive capex.

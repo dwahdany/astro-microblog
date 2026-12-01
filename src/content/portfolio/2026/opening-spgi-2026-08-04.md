@@ -7,7 +7,7 @@ is_draft: false
 move: open
 legs:
   - ticker: SPGI
-    weight: 0.085   # was 0.0%
+    weight: 0.090   # was 0.0%
 ---
 
 Rebound Capital idea. They rate funds and took a hit recently.

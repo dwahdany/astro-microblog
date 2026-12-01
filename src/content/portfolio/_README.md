@@ -137,6 +137,30 @@ period-end snapshot; `--force` writes anyway if you know better.
 Unmapped or oddly-named symbols go in `scripts/ib-symbol-map.json`
 (broker symbol → Yahoo Finance symbol).
 
+#### Where a weight comes from
+
+A weight is a holding's value over the value of the book, and the value that
+counts is the broker's. When a statement's positions are dated the decision day
+the importer uses the broker's own value per share for every holding; its
+timeline says how many decisions were "valued by IBKR on the day". A normal
+statement only values the book on its last day, so fetch a one-day report for
+each trade date (`fetch --from D --to D`, or `fetch_activity` with both dates
+set) before importing it.
+
+Where no statement is dated the day, the importer falls back to quantity ×
+the cached price, scaled by how far the broker's value stood from that cached
+price on the nearest days it did value the holding. The scaling matters for a
+**proxy** series: the UCITS cybersecurity ETF is cached as its US sibling, a
+different fund priced about 1.6× higher, which once overstated that holding by
+the same factor in every entry.
+
+```sh
+node scripts/import-ib.mjs private/* --reweigh   # update the weights of entries already here
+```
+
+`--reweigh` rewrites only the `weight:` line of each leg (and its `# was`
+comment); titles, text and draft flags are left exactly as written.
+
 #### Option contracts
 
 An option is mapped like anything else, to its OCC symbol without the padding

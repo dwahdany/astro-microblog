@@ -7,7 +7,7 @@ is_draft: true
 move: open
 legs:
   - ticker: ANT
-    weight: 0.085   # was 0.0%
+    weight: 0.090   # was 0.0%
 ---
 
 <!-- DRAFT, imported from a broker statement. The weights are real; the
