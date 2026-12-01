@@ -57,6 +57,13 @@
     "fidelity": "exact",
     "assetclass": "stocks"
   },
+  "ANT": {
+    "symbol": "ANT",
+    "name": "Anthropic, PBC",
+    "fidelity": "exact",
+    "note": "Class A common (US03703U1079). Listed 2026-11-19, so the series starts there; a decision dated earlier is snapped to the first trading day by the engine.",
+    "assetclass": "stocks"
+  },
   "22UA.DE": {
     "symbol": "BNTX",
     "name": "BioNTech",
