@@ -221,11 +221,20 @@ async function flexDownload({ token, queryId }, day) {
   if (!sent) throw new FlexError(null, 'protocol');
   if (!sent.ok || !sent.reference || !/^[\w-]{1,64}$/.test(sent.reference)) throw new FlexError(sent.code, sent.code ? kindOf(sent.code) : 'protocol');
 
-  const getUrl = sent.url ? trustedGetUrl(sent.url) : GET_URL;
+  let getUrl = sent.url ? trustedGetUrl(sent.url) : GET_URL;
   const delays = [3, 5, 10, 15, 20, 30];
   let waited = 0;
   for (let attempt = 0; ; attempt++) {
-    const text = await get(getUrl, { v: '3', t: token, q: sent.reference });
+    let text;
+    try {
+      text = await get(getUrl, { v: '3', t: token, q: sent.reference });
+    } catch (e) {
+      // IBKR sometimes points at a sibling host (gdcdyn) that does not always
+      // resolve. The documented host serves the same reference code.
+      if (e.kind !== 'http' || getUrl === GET_URL) throw e;
+      getUrl = GET_URL;
+      text = await get(getUrl, { v: '3', t: token, q: sent.reference });
+    }
     const st = parseStatus(text);
     if (!st) {
       if (!text.trimStart().startsWith('<FlexQueryResponse')) throw new FlexError(null, 'protocol');

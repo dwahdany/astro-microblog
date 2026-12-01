@@ -238,7 +238,15 @@ async def flex_download(
     delays = [3, 5, 10, 15, 20, 30]
     attempt = 0
     while True:
-        r = await client.get(get_url, params={"v": "3", "t": tok, "q": st.reference_code})
+        try:
+            r = await client.get(get_url, params={"v": "3", "t": tok, "q": st.reference_code})
+        except httpx.TransportError:
+            # The sibling host IBKR points at (gdcdyn) does not always resolve;
+            # the documented one serves the same reference code.
+            if get_url == GET_URL:
+                raise
+            get_url = GET_URL
+            r = await client.get(get_url, params={"v": "3", "t": tok, "q": st.reference_code})
         r.raise_for_status()
         st2 = parse_status(r.text)
         if st2 is None:

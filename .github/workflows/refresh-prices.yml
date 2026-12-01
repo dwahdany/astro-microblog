@@ -14,6 +14,10 @@ on:
         description: 'Commit the refreshed cache back to the branch'
         type: boolean
         default: true
+      ibkr_day:
+        description: 'Diagnostic: ask IBKR for this one day (YYYY-MM-DD) and write nothing'
+        type: string
+        required: false
 
 permissions:
   contents: write
@@ -50,7 +54,14 @@ jobs:
         env:
           IBKR_FLEX_TOKEN: ${{ secrets.IBKR_FLEX_TOKEN }}
           IBKR_FLEX_QUERY_ID: ${{ secrets.IBKR_FLEX_QUERY_ID }}
-        run: node scripts/ibkr-marks.mjs
+          # Passed through the environment, never spliced into the command.
+          IBKR_DAY: ${{ inputs.ibkr_day }}
+        run: |
+          if [ -n "$IBKR_DAY" ]; then
+            node scripts/ibkr-marks.mjs --day "$IBKR_DAY" --dry-run
+          else
+            node scripts/ibkr-marks.mjs
+          fi
 
       # Always publish the result as an artifact, so a run is useful even when
       # the commit step is skipped or the branch is protected.
