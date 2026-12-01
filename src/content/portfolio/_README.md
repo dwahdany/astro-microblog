@@ -116,8 +116,9 @@ in `npm run dev` only).
 `scripts/import-ib.mjs` turns Interactive Brokers activity data into draft
 entries. Statements contain share counts, cost basis and your account number —
 keep them in `private/`, which is gitignored. Nothing but weights comes out the
-other end. Two input formats are accepted and may be mixed; overlapping files
-deduplicate by trade timestamp:
+other end — with one exception, option contracts, described below. Two input
+formats are accepted and may be mixed; overlapping files deduplicate by trade
+timestamp:
 
 - **Activity Statement CSV**, downloaded by hand from Client Portal
   (Performance & Reports > Statements > Activity, CSV).
@@ -135,6 +136,43 @@ period-end snapshot; `--force` writes anyway if you know better.
 
 Unmapped or oddly-named symbols go in `scripts/ib-symbol-map.json`
 (broker symbol → Yahoo Finance symbol).
+
+#### Option contracts
+
+An option is mapped like anything else, to its OCC symbol without the padding
+(`"ANT   280121C00060000": "ANT280121C00060000"`), and is weighed as
+quantity × 100 × price. No public feed used here serves a daily history for a
+single contract, so its price comes from the broker: the importer divides the
+statement's end-of-day position value by the number of shares it controls and
+writes that per-share price, rounded to the cent, into `src/data/prices.json`
+as a series marked `source: "broker"`. It is a market price, not a price paid,
+and it is the only number other than a weight that leaves `private/`.
+
+The importer adds one point per statement it reads. Day to day the series is
+advanced by `scripts/ibkr-marks.mjs`, which the nightly Action runs after
+`fetch-prices.mjs` (which never fetches such a series itself): it asks the Flex
+Web Service for one day at a time and appends that day's price for every
+contract the cache already tracks. A day IBKR has not finalised yet is asked
+for again on the next run, so the contract can trail the stocks by a day.
+
+The Action needs two repository secrets, `IBKR_FLEX_TOKEN` and
+`IBKR_FLEX_QUERY_ID` — the same two values as in `private/ibkr.env`:
+
+```sh
+gh secret set IBKR_FLEX_TOKEN      # paste the token
+gh secret set IBKR_FLEX_QUERY_ID   # paste the query id
+```
+
+The repository and its Action logs are public, so that script keeps the report
+in memory, prints nothing but ticker symbols and dates, and never writes the
+report anywhere. The token expires (after at most a year): when IBKR refuses
+it, the prices are still committed and then the run **fails on purpose**, so
+GitHub tells you. Generate a new token and set the secret again.
+
+```sh
+node scripts/ibkr-marks.mjs --dry-run                    # what the Action would do, locally
+node scripts/ibkr-marks.mjs --day 2026-11-25 --dry-run   # ask for one specific day
+```
 
 #### The IBKR connector
 

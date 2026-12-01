@@ -38,6 +38,20 @@ jobs:
           PRICE_GAP_MS: '1500'
         run: node scripts/fetch-prices.mjs --verbose
 
+      # Option contracts have no price feed; their end-of-day price comes from
+      # the broker (see scripts/ibkr-marks.mjs). This repository and its logs
+      # are public: the script keeps the report in memory and prints nothing but
+      # ticker symbols and dates. The two secrets exist on this step only.
+      # continue-on-error so that an expired token never holds back the other
+      # prices; the last step then fails the run so it gets noticed.
+      - name: Advance broker marks (IBKR)
+        id: marks
+        continue-on-error: true
+        env:
+          IBKR_FLEX_TOKEN: ${{ secrets.IBKR_FLEX_TOKEN }}
+          IBKR_FLEX_QUERY_ID: ${{ secrets.IBKR_FLEX_QUERY_ID }}
+        run: node scripts/ibkr-marks.mjs
+
       # Always publish the result as an artifact, so a run is useful even when
       # the commit step is skipped or the branch is protected.
       - name: Upload cache as artifact
@@ -61,3 +75,9 @@ jobs:
           git add src/data/prices.json
           git commit -m "Refresh portfolio price cache"
           git push
+
+      - name: Fail the run if IBKR refused the credentials
+        if: ${{ steps.marks.outcome == 'failure' }}
+        run: |
+          echo "::error::The IBKR marks step failed (an expired or refused Flex token, most likely); option prices are no longer advancing. See the 'Advance broker marks' step."
+          exit 1

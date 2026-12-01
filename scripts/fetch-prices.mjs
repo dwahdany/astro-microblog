@@ -303,7 +303,20 @@ const existing = existsSync(OUT) ? JSON.parse(readFileSync(OUT, 'utf8')) : { ser
 const series = { ...(existing.series ?? {}) };
 const failed = [];
 
-await warmUp([...wanted].some((s) => !NASDAQ_MAP[s]));
+/**
+ * An option contract is not fetched here at all. No feed this script uses
+ * serves a usable per-contract history, so it is priced from the broker's own
+ * end-of-day valuation instead: scripts/import-ib.mjs creates the series with
+ * `source: 'broker'` and scripts/ibkr-marks.mjs advances it (the next step of
+ * the nightly Action). Here it is carried over untouched and never counted as
+ * a failure — one symbol this script cannot fetch must not block the commit
+ * for every other series. The symbol test covers a cache that has lost the
+ * series.
+ */
+const OCC_CONTRACT = /^[A-Z]{1,6}\d{6}[CP]\d{8}$/;
+const isBrokerMarked = (symbol) => existing.series?.[symbol]?.source === 'broker' || OCC_CONTRACT.test(symbol);
+
+await warmUp([...wanted].some((s) => !NASDAQ_MAP[s] && !isBrokerMarked(s)));
 
 /** Persist after every symbol: a run that dies at symbol 8 must not throw away
  *  the first seven, which cost minutes of backoff to obtain. */
@@ -344,6 +357,16 @@ function isFresh(symbol) {
 }
 
 async function grab(symbol) {
+  if (isBrokerMarked(symbol)) {
+    const s = existing.series?.[symbol];
+    if (s?.dates?.length) {
+      series[symbol] = s;
+      console.log(`  ${symbol.padEnd(12)} kept ${String(s.dates.length).padStart(4)} broker mark(s) to ${s.dates.at(-1)} — advanced by ibkr-marks.mjs`);
+      return s;
+    }
+    console.log(`  ${symbol.padEnd(12)} no broker marks yet — run the IBKR import (not fetched, not a failure)`);
+    return null;
+  }
   if (isFresh(symbol)) {
     const s = existing.series[symbol];
     series[symbol] = s;
@@ -395,7 +418,7 @@ for (const symbol of [...wanted].sort()) {
     const ccy = s.currency === 'GBp' || s.currency === 'GBX' ? 'GBP' : s.currency;
     if (ccy !== baseCurrency) quoteCurrencies.add(ccy);
   }
-  if (!NASDAQ_MAP[symbol]) await sleep(SYMBOL_GAP_MS); // only Yahoo needs the pause: bursts get this IP throttled for minutes
+  if (!NASDAQ_MAP[symbol] && !isBrokerMarked(symbol)) await sleep(SYMBOL_GAP_MS); // only Yahoo needs the pause: bursts get this IP throttled for minutes
 }
 
 /**

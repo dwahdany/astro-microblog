@@ -13,9 +13,13 @@
  *   - the XML a Flex Web Service query returns (see scripts/ibkr-flex-mcp.py,
  *     which Claude Code calls to pull these on demand)
  *
- * Out: weights, and nothing else. No quantity, no price, no value, no account
- * id ever reaches a file this script writes. That asymmetry is the point: the
- * published log describes the shape of the book, never its size.
+ * Out: weights — and, for option contracts only, the broker's end-of-day price
+ * per share, which goes into the price cache because no public feed here
+ * carries a per-contract history (see "broker marks" below). That is a market
+ * price, the same number a quote page shows, rounded to the cent. No quantity,
+ * no price PAID, no position value, no account id ever reaches a file this
+ * script writes. That asymmetry is the point: the published log describes the
+ * shape of the book, never its size.
  *
  * WHY ACTIVITY STATEMENTS AND NOT THE TRADE EXPORT
  * ------------------------------------------------
@@ -40,11 +44,14 @@
  *   --map <json>    Symbol map (default scripts/ib-symbol-map.json).
  *   --prices <json> Price cache (default src/data/prices.json).
  *   --force         Emit entries even when verification failed.
+ *   --show-quantities  Print share counts in mismatch messages (off by default:
+ *                   this output is not only read by you).
  */
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isUsTradingDay } from './us-market-calendar.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(HERE, '..');
@@ -185,6 +192,7 @@ function readFlex(text, label) {
           Conid: a.conid ?? '',
           'Security ID': a.isin || a.securityID || '',
           'Listing Exch': a.listingExchange ?? '',
+          Multiplier: a.multiplier ?? '',
         });
         break;
       case 'Transfer':
@@ -256,6 +264,9 @@ function readFlex(text, label) {
       Symbol: a.symbol ?? '',
       Quantity: String(a.position ?? ''),
       Value: String(a.positionValue ?? ''),
+      // A period ending on a weekend still reports Friday's positions; this is
+      // the day the valuation actually belongs to.
+      'Report Date': flexDate(a.reportDate) ?? '',
     });
   }
 
@@ -371,6 +382,10 @@ const opt = (name) => {
   const i = argv.indexOf(`--${name}`);
   return i >= 0 ? argv[i + 1] : null;
 };
+// Position sizes are private and this output is read by more than the owner
+// (the MCP connector hands it to a model), so a mismatch names the symbol and
+// the direction only. Pass --show-quantities in your own terminal to see them.
+const SHOW_QTY = flags.has('--show-quantities');
 const files = argv.filter((a, i) => !a.startsWith('--') && !argv[i - 1]?.match(/^--(map|prices)$/));
 
 if (!files.length) {
@@ -415,14 +430,30 @@ for (const file of files) {
   for (const r of st.get('Financial Instrument Information') ?? []) {
     const sym = r.Symbol;
     if (!sym) continue;
+    // A later file may describe the same instrument with fewer columns (the
+    // Flex query has no multiplier unless it is ticked); never let that blank
+    // out a multiplier an earlier file did state.
+    const stated = num(r.Multiplier);
     instruments.set(sym, {
       symbol: sym,
       description: r.Description ?? '',
       isin: r['Security ID'] ?? '',
       exchange: r['Listing Exch'] ?? '',
       category: r['Asset Category'] ?? '',
+      multiplier: stated > 0 ? stated : instruments.get(sym)?.multiplier ?? NaN,
     });
   }
+
+  // A statement without the Financial Instrument Information section still
+  // says what each traded or held row IS. Without this an option nobody
+  // described would be weighed as if it were one share per contract.
+  const noteCategory = (r) => {
+    const sym = r.Symbol, category = r['Asset Category'] ?? '';
+    if (!sym || !category || category.startsWith('Forex') || instruments.has(sym)) return;
+    instruments.set(sym, { symbol: sym, description: '', isin: '', exchange: '', category, multiplier: NaN });
+  };
+  for (const r of st.get('Trades') ?? []) noteCategory(r);
+  for (const r of st.get('Open Positions') ?? []) noteCategory(r);
 
   for (const r of st.get('Transfers') ?? []) {
     const sym = r.Symbol, qty = num(r.Qty);
@@ -446,7 +477,7 @@ for (const file of files) {
     if (r.DataDiscriminator !== 'Summary') continue;
     const sym = r.Symbol, qty = num(r.Quantity), value = num(r.Value);
     if (!sym || !Number.isFinite(qty)) continue;
-    positions.set(sym, { qty, currency: r.Currency ?? '', value });
+    positions.set(sym, { qty, currency: r.Currency ?? '', value, reportDate: r['Report Date'] || null });
   }
 
   // The statement period end is the snapshot date; take it from the last event
@@ -587,7 +618,7 @@ for (const date of [...eventsByDate.keys()].sort()) {
   for (const e of eventsByDate.get(date)) {
     const cur = ledger.get(e.key) ?? 0;
     const next = cur + e.dq;
-    if (next < -1e-9) problems.push(`${date}: ${labelOfKey(e.key)} would go to ${next} — history is incomplete.`);
+    if (next < -1e-9) problems.push(`${date}: ${labelOfKey(e.key)} would go negative — history is incomplete.${SHOW_QTY ? ` (${next})` : ''}`);
     if (Math.abs(next) < 1e-9) ledger.delete(e.key); else ledger.set(e.key, next);
     touched.add(e.key);
   }
@@ -612,7 +643,10 @@ for (const snap of snapshots) {
   for (const key of all) {
     const got = q.get(key) ?? 0;
     const want = snap.positions.get(key)?.qty ?? 0;
-    if (Math.abs(got - want) > 1e-6) bad.push(`${labelOfKey(key)}: reconstructed ${got}, IB says ${want}`);
+    if (Math.abs(got - want) > 1e-6) {
+      const how = got === 0 ? 'IB holds it, the ledger does not' : want === 0 ? 'the ledger holds it, IB does not' : got > want ? 'the ledger has more than IB' : 'the ledger has less than IB';
+      bad.push(`${labelOfKey(key)}: ${how}${SHOW_QTY ? ` (reconstructed ${got}, IB says ${want})` : ''}`);
+    }
   }
   if (bad.length) { verified = false; console.log(`  ${snap.date}  MISMATCH`); for (const b of bad) console.log(`      ${b}`); }
   else console.log(`  ${snap.date}  ok — ${all.size} positions agree`);
@@ -652,6 +686,134 @@ if (!prices) {
   process.exit(verified ? 0 : 1);
 }
 
+/**
+ * An option is quoted per share and held per contract, so its value is
+ * quantity x multiplier x price. Leaving the multiplier out would shrink the
+ * position a hundredfold and nothing would look broken — the snapshot check
+ * above compares quantities only. Use the statement's own Multiplier column
+ * when it has one; otherwise a listed equity option is 100 shares.
+ */
+const isOption = (category) => /option/i.test(category ?? '');
+function multiplierOf(key) {
+  let option = false;
+  for (const alias of aliasesOfKey.get(key) ?? [key]) {
+    const info = instruments.get(alias);
+    if (info?.multiplier > 0) return info.multiplier;
+    if (isOption(info?.category)) option = true;
+  }
+  return option ? 100 : 1;
+}
+
+// ---- broker marks ---------------------------------------------------------
+/**
+ * No public feed this project uses serves a daily history for a single option
+ * contract (Nasdaq has the live chain only; Yahoo throttles, and its "close"
+ * for a thinly traded contract is the last print, which can be days old). The
+ * broker values every open position at each day's close, so the statement
+ * itself is the price source: value / (quantity x multiplier) is the per-share
+ * price of the contract on the position's report date.
+ *
+ * Rounded to the cent on purpose. The price is public; the two numbers it is
+ * divided out of are not, and an unrounded quotient could give them away.
+ *
+ * Here that is one mark per statement, dated by the position's report date.
+ * Day to day the series is advanced by scripts/ibkr-marks.mjs, which the
+ * nightly Action runs with the Flex token from the repository secrets and
+ * which does the same division on a one-day report. scripts/fetch-prices.mjs
+ * leaves such a series alone (it is marked `source: 'broker'`) and never asks
+ * a feed for it.
+ */
+const BROKER = 'broker';
+const brokerMarks = new Map(); // ticker -> { currency, name, points: Map<date, price> }
+for (const snap of snapshots) {
+  for (const [key, pos] of snap.positions) {
+    const aliases = [...(aliasesOfKey.get(key) ?? [key])];
+    if (!aliases.some((a) => isOption(instruments.get(a)?.category))) continue;
+    const y = yahooOf(key);
+    if (!y) continue;
+    // A statement ending on a weekend or a holiday still values the position,
+    // at the last price; a bar there would be a day on which nothing traded.
+    const date = [pos.reportDate, snap.date].find((d) => d && isUsTradingDay(d));
+    const shares = pos.qty * multiplierOf(key);
+    if (!date || !Number.isFinite(pos.value) || !shares) continue;
+    const px = Math.round((pos.value / shares) * 100) / 100;
+    if (!(px > 0)) continue;
+    if (!brokerMarks.has(y)) {
+      const name = aliases.map((a) => instruments.get(a)?.description).find(Boolean);
+      brokerMarks.set(y, { currency: pos.currency || 'USD', name, points: new Map() });
+    }
+    brokerMarks.get(y).points.set(date, px);
+  }
+}
+
+/**
+ * The day a contract is sold it is gone from the positions, so no statement
+ * ever prices it on or after that day — and the return engine applies a
+ * decision on the first priced day on or after its date. Without a bar there
+ * the exit entry would be dropped and the position would stay on the page for
+ * ever. So a sale gets a CLOSING BAR that repeats the last price, and the
+ * series is flagged `closed` (scripts/ibkr-marks.mjs does the same, and reads
+ * the flag so it does not add another). The bar is flat: the sale day's own
+ * move is not in the record, because the sale price is a price received.
+ */
+const optionTicker = (key) => {
+  const aliases = [...(aliasesOfKey.get(key) ?? [key])];
+  return aliases.some((a) => isOption(instruments.get(a)?.category)) ? yahooOf(key) : null;
+};
+const exitsOf = new Map(); // ticker -> [date]
+for (const step of timeline) {
+  for (const key of step.touched) {
+    if (!step.before.has(key) || step.after.has(key)) continue;
+    const y = optionTicker(key);
+    if (!y) continue;
+    if (!exitsOf.has(y)) exitsOf.set(y, []);
+    exitsOf.get(y).push(step.date);
+  }
+}
+
+let marksChanged = false;
+const brokerTickers = new Set([...brokerMarks.keys(), ...exitsOf.keys()]);
+for (const ticker of brokerTickers) {
+  const m = brokerMarks.get(ticker);
+  const cached = prices.series?.[ticker]?.source === BROKER ? prices.series[ticker] : null;
+  const points = new Map();
+  if (cached) cached.dates.forEach((d, i) => points.set(d, cached.adjClose[i]));
+  for (const [d, v] of m?.points ?? []) points.set(d, v);
+  for (const d of (exitsOf.get(ticker) ?? []).sort()) {
+    if (points.has(d)) continue;
+    const prior = [...points.keys()].filter((k) => k < d).sort().at(-1);
+    if (prior) points.set(d, points.get(prior));
+  }
+  if (!points.size) continue;
+  const dates = [...points.keys()].sort();
+  const next = {
+    symbol: ticker,
+    name: (cached?.name && cached.name !== ticker ? cached.name : m?.name) || ticker,
+    currency: m?.currency ?? cached?.currency ?? 'USD',
+    instrumentType: 'OPTION',
+    source: BROKER,
+    dates,
+    adjClose: dates.map((d) => points.get(d)),
+  };
+  // `closed`: the last bar is a closing bar. `checkedThrough`: how far
+  // scripts/ibkr-marks.mjs has read past the last bar. Both are its place
+  // markers; keep them unless a newer bar has made them moot.
+  const closed = [exitsOf.get(ticker)?.sort().at(-1), cached?.closed].find((d) => d && d === dates.at(-1));
+  if (closed) next.closed = closed;
+  if (cached?.checkedThrough > dates.at(-1)) next.checkedThrough = cached.checkedThrough;
+  if (JSON.stringify(next) !== JSON.stringify(prices.series?.[ticker])) marksChanged = true;
+  prices.series[ticker] = next;
+}
+if (brokerTickers.size) {
+  console.log('\nBroker marks (option contracts are priced from the statements, not a feed):');
+  for (const ticker of brokerTickers) {
+    const s = prices.series[ticker];
+    if (!s) continue;
+    const shown = s.dates.length > 6 ? `${s.dates[0]} .. ${s.dates.at(-1)}` : s.dates.join(', ');
+    console.log(`  ${ticker}  ${s.dates.length} day(s): ${shown}${s.closed ? ` (closed ${s.closed})` : ''}`);
+  }
+}
+
 const missing = new Set();
 function weightsAt(qtyMap, date) {
   const vals = new Map();
@@ -661,7 +823,7 @@ function weightsAt(qtyMap, date) {
     if (!y) continue;
     const lvl = levelInBase(prices, y, date, baseCurrency);
     if (lvl == null) { missing.add(`${labelOfKey(key)} -> ${y}`); continue; }
-    const v = q * lvl;
+    const v = q * multiplierOf(key) * lvl;
     vals.set(y, v);
     total += v;
   }
@@ -673,10 +835,67 @@ function weightsAt(qtyMap, date) {
 
 const roundW = (w) => Math.round(w * 200) / 200;
 
+/**
+ * A holding can be on the books before it has ever printed a close: an IPO
+ * allocation is booked on pricing night, the day before the first trade. No
+ * close exists for it on the trade date, so the step cannot be weighed there.
+ * The return engine snaps such a leg forward to the first day the instrument
+ * traded (W-SNAP-FIRST) and applies the declared weight on that day — so that
+ * is the day to weigh it on. The entry keeps the trade date; only the prices
+ * the weights are read at move.
+ *
+ * Only a short gap is treated this way (pricing night, plus a weekend or a
+ * holiday). `dates[0]` is the first CACHED close, not a listing date: a series
+ * that starts weeks late is a hole in the cache, and re-weighing the book at
+ * the far end of it would be quietly wrong. Those are left on the trade date,
+ * where the holding has no price, lands in `missing` and blocks the write.
+ */
+const MAX_SNAP_DAYS = 7;
+const daysApart = (a, b) => Math.round((Date.parse(b) - Date.parse(a)) / 86_400_000);
+
+function weighDate(qtyMap, date) {
+  let d = date;
+  const late = [];
+  for (const [key] of qtyMap) {
+    const y = yahooOf(key);
+    const first = y ? prices?.series?.[y]?.dates?.[0] : null;
+    if (!first || first <= date || daysApart(date, first) > MAX_SNAP_DAYS) continue;
+    late.push(y);
+    if (first > d) d = first;
+  }
+  return { at: d, late };
+}
+
 const planned = [];
+const snapped = [];
+const unmarked = [];
 for (const step of timeline) {
-  const before = weightsAt(step.before, step.date);
-  const after = weightsAt(step.after, step.date);
+  // A broker-marked contract has a price only on the days someone asked the
+  // broker for one. Weighing a trade with last week's price — and having the
+  // engine then apply it on whatever day the next price turns up — is quietly
+  // wrong, so it is refused until that day's mark has been fetched.
+  for (const key of step.touched) {
+    // Only what is still held after the step is weighed here: a sale lands on
+    // its closing bar, and a contract bought and sold the same day never
+    // appears in an entry at all.
+    if (!step.after.has(key)) continue;
+    const y = optionTicker(key);
+    const series = y ? prices.series?.[y] : null;
+    if (y && !(series?.source === BROKER && series.dates.includes(step.date))) unmarked.push({ ticker: y, date: step.date });
+  }
+  const { at, late } = weighDate(step.after, step.date);
+  if (at !== step.date) {
+    // The engine snaps each leg on its own, so a leg that DID have a close on
+    // the trade date is applied there, not on the snap date: its "was" figure
+    // and its weight below are read a day or more late. Say so by name.
+    const listed = [...step.touched].map((key) => yahooOf(key)).filter((y) => y && !late.includes(y));
+    snapped.push(
+      `${step.date} weighed at ${at} closes (${late.join(', ')} had not traded yet)` +
+        (listed.length ? ` — check by hand: ${listed.join(', ')} traded on ${step.date} and the engine applies it there` : '')
+    );
+  }
+  const before = weightsAt(step.before, at);
+  const after = weightsAt(step.after, at);
   const legs = [...step.touched]
     .map((key) => yahooOf(key))
     .filter(Boolean)
@@ -698,6 +917,20 @@ if (missing.size) {
   verified = false;
 }
 
+if (unmarked.length) {
+  console.log('\n! No broker price on the trade date for an option contract. Fetch it, then run this again:');
+  for (const day of [...new Set(unmarked.map((u) => u.date))].sort()) {
+    const tickers = [...new Set(unmarked.filter((u) => u.date === day).map((u) => u.ticker))].join(', ');
+    console.log(`    node scripts/ibkr-marks.mjs --day ${day}      # ${tickers}`);
+  }
+  verified = false;
+}
+
+if (snapped.length) {
+  console.log('\n! Held before its first close — weighed on the first day it traded, as the engine does:');
+  for (const line of snapped) console.log(`    ${line}`);
+}
+
 console.log(`\nWeight timeline (${planned.length} decisions):`);
 for (const p of planned) {
   const legs = p.legs.map((l) => `${l.ticker} ${(l.before * 100).toFixed(1)}%→${(l.after * 100).toFixed(1)}%`).join(', ');
@@ -716,6 +949,15 @@ if (!verified && !flags.has('--force')) {
   console.log('\nRefusing to write: the reconstruction did not verify (see above).');
   console.log('Fix the inputs, or pass --force if you are sure the weights are right.');
   process.exit(1);
+}
+
+if (marksChanged) {
+  // Same shape and key order fetch-prices.mjs writes, so the diff stays small.
+  const sorted = {};
+  for (const k of Object.keys(prices.series).sort()) sorted[k] = prices.series[k];
+  const pricesPath = opt('prices') ? resolve(opt('prices')) : join(REPO, 'src/data/prices.json');
+  writeFileSync(pricesPath, JSON.stringify({ ...prices, series: sorted }, null, 0) + '\n');
+  console.log(`  broker marks written to ${pricesPath}`);
 }
 
 let written = 0;
