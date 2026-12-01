@@ -28,9 +28,15 @@
  * simply asked for again on the next run; a day is only recorded when the
  * report's positions are dated that very day.
  *
- * It only ever extends series that already exist in the cache with
- * `source: "broker"`. A new contract gets its first mark from the importer,
- * which is also where its symbol mapping is decided.
+ * It extends the series the cache already marks `source: "broker"`, and only
+ * contracts still held set which days are asked for. A contract that
+ * scripts/ib-symbol-map.json sends to an OCC-style ticker but that has no
+ * series yet gets one the first time it shows up in a report — that is how
+ * `--day <trade date>` supplies the trade-date price the importer insists on.
+ * The mapping itself is still decided in the importer's symbol map.
+ *
+ * The day a tracked contract is no longer held it gets one flat closing bar
+ * and is flagged `closed`, so the exit entry has a priced day to land on.
  *
  * USAGE
  *   node scripts/ibkr-marks.mjs              # advance to yesterday, write the cache
